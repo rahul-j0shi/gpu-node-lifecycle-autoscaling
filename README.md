@@ -1,165 +1,229 @@
-# Paying Only for Tokens Served: Queue-Driven, Spot-Aware GPU Autoscaling for LLM Inference
+# From Rack to Tokens: Zero-Touch GPU Node Lifecycle and Queue-Driven Autoscaling for LLM Inference
 
 Nov 23, 2026 · @Rahul
 
-**Abstract.** This project builds an event-driven autoscaling system for LLM inference on Kubernetes. Instead of CPU or memory utilisation, which misrepresent the load on a GPU-bound model server, it scales workers on queue depth: the number of requests or tokens waiting. It uses KEDA to scale worker pods, including to zero, and a node provisioner to add and remove GPU nodes. It handles spot-instance interruptions by draining in-flight requests within the reclaim notice. A cost model and a replayed bursty workload compare five scaling policies on cost per million tokens, idle GPU-hours, tail time-to-first-token and requests lost to preemption.
+**Abstract.** This project builds the system that takes a GPU server from powered-off hardware to serving tokens, and back again. The source of truth is NetBox, which records every machine, interface, address and lifecycle state. Machines are controlled out of band through their baseboard management controllers (BMCs) over Redfish and IPMI. They network-boot over DHCP, PXE/iPXE, TFTP and HTTP, are registered in DNS, are imaged and joined to Kubernetes, and must pass burn-in before they receive work. A health subsystem watches GPU telemetry, and on a fault it drains, quarantines, repairs and returns nodes to service. On top of that fleet, a queue-driven autoscaler adds and removes serving capacity, including scale-to-zero and spot-instance drain, and accounts for cost per million tokens. The whole system runs on one workstation, using KVM virtual machines as servers with emulated BMCs; GPUs are simulated.
 
-**Project 6 of 6** in the inference-systems series. The full system runs on a local multi-node Kubernetes cluster (k3d) on a CPU-only Ubuntu workstation (16 GB RAM); GPU workers and GPU nodes are simulated with faithful timing and metrics.
+**Project 6 of 6** in the inference-systems series. It requires an Ubuntu workstation (16 GB RAM) with hardware virtualisation enabled for KVM (check with `kvm-ok`).
 
 ## 1. Problem and motivation
 
-GPUs dominate the cost of serving language models, and a GPU bills by the hour whether or not it is generating tokens. Real traffic is bursty: peaks during working hours, troughs at night, sudden spikes from batch jobs or agents. A fixed fleet sized for the peak wastes most of its hours; one sized for the average misses its latency targets at peak.
+AI clouds and frontier labs operate fleets of thousands of GPU servers, and every hour a server is not serving is lost revenue. Bringing a server online, keeping it healthy and retiring it is now a dedicated engineering discipline. Recent postings make this explicit:
 
-Kubernetes' default Horizontal Pod Autoscaler scales on CPU and memory utilisation, and both mislead for LLM servers. CPU stays low because the GPU does the work, and GPU memory looks constant because engines like vLLM reserve their KV-cache memory at startup. Requests can pile up while the pod appears idle ([analysis](https://dev.to/soniarotglam/why-vllm-autoscaling-on-kubernetes-breaks-and-what-to-use-instead-1231)). The signal that tracks real load is the **queue**: how many requests or tokens are waiting. The vLLM Production Stack's reference configuration scales on `vllm:num_requests_waiting` through KEDA ([vLLM Production Stack](https://docs.vllm.ai/projects/production-stack/en/latest/use_cases/autoscaling-keda.html)).
+- Together AI asks for automated, zero-touch provisioning of GPU nodes from firmware and OS imaging through cluster join and validation, and lists PXE/iPXE, Redfish/IPMI and BMC experience ([posting](https://jobs.generalcatalyst.com/companies/together-ai-2/jobs/99550734-engineering-manager-kubernetes-bare-metal-infrastructure), [posting](https://jobs.generalcatalyst.com/companies/together-ai-2/jobs/86601899-junior-senior-staff-software-engineer-inference-compute-infrastructure-engineering)).
+- Lambda's fleet roles list PXE, Redfish, IPMI, BMC, DHCP and DNS, NetBox or DCIM tooling, DPUs, and OS imaging ([posting](https://seedtable.com/jobs/40472)).
+- Anthropic's Node Infra team owns ingestion, bring-up, health checking and automated repair across GPU, TPU and Trainium nodes ([posting](https://www.indexventures.com/startup-jobs/anthropic/staff-software-engineer-node-infra-5/)).
+- OpenAI's Hardware Health team owns drain, quarantine, repair, RMA and return-to-service workflows ([posting](https://openai.com/careers/software-engineer-hardware-health-san-francisco/)).
 
-Cost can fall further with **spot** (preemptible) GPUs, sold cheaply but reclaimable with about two minutes' notice. Using them safely requires draining in-flight work before the node disappears. This remains a gap even in mature systems: NVIDIA Dynamo's planner documentation states that scale-down does not drain in-flight requests ([Dynamo Planner](https://docs.nvidia.com/dynamo/latest/components/planner)).
+Health matters as much as provisioning: one unhealthy GPU node can stall or fail a distributed job across many nodes ([NVIDIA Health Validation](https://docs.nvidia.com/health-validation/getting-started/overview.md)).
 
-## 2. Background: Kubernetes autoscaling, spot capacity, unit economics
+Above the fleet sits the serving layer. Kubernetes' default autoscaler scales on CPU and memory, which misrepresent load on a GPU-bound model server; the signal that tracks load is the request queue ([analysis](https://dev.to/soniarotglam/why-vllm-autoscaling-on-kubernetes-breaks-and-what-to-use-instead-1231), [vLLM Production Stack](https://docs.vllm.ai/projects/production-stack/en/latest/use_cases/autoscaling-keda.html)). In a real GPU cloud, scaling up does not create a virtual machine from nothing: it powers on and provisions a physical server. This project connects the two layers, so autoscaling decisions drive the real machine lifecycle and its real cold-start time.
 
-### 2.1 Kubernetes building blocks
+## 2. Background
 
-A **pod** is one or more containers scheduled together; a **deployment** keeps a desired number of identical pods running; a **node** is a machine that runs pods. A **service** gives pods a stable network address. The **scheduler** places pods on nodes with enough resources; pods that do not fit stay **Pending**.
+### 2.1 Out-of-band management: BMC, IPMI and Redfish
 
-### 2.2 Two layers of autoscaling
+Every server has a **baseboard management controller (BMC)**, a small independent computer on the motherboard with its own network port. It works even when the server is off or its OS has crashed. Through it, software can power the machine on and off, choose the next boot device, read sensors (temperatures, fans, power), read the hardware event log, and update firmware.
 
-- **Pod autoscaling** changes how many replicas run. The **HPA** adjusts replicas toward a target metric. **KEDA** (Kubernetes Event-Driven Autoscaling, a CNCF graduated project since August 2023) feeds the HPA from external **scalers**, such as a Prometheus query or a Redis list length, and adds **scale-to-zero** ([CNCF](https://www.cncf.io/announcements/2023/08/22/cloud-native-computing-foundation-announces-graduation-of-kubernetes-autoscaler-keda/)).
-- **Node autoscaling** changes how many machines exist. The Cluster Autoscaler and **Karpenter** add nodes when pods are Pending and remove nodes that are empty or underused.
+- **IPMI** is the older binary protocol, driven with tools like `ipmitool` (`ipmitool -H <bmc> power on`).
+- **Redfish** (DMTF standard) is the modern REST API: JSON over HTTPS. Resources live under `/redfish/v1/`; a server is a `ComputerSystem` under `/redfish/v1/Systems/<id>`. Power is changed with the `ComputerSystem.Reset` action; a one-time boot from the network is set by patching `Boot.BootSourceOverrideTarget` to `Pxe`.
 
-The two interact: KEDA creates pods, pods go Pending, the node provisioner adds a GPU node, the model loads, and only then is capacity live. That chain, often minutes for a GPU node plus model load, is the **cold-start** cost every policy must account for.
+### 2.2 Network boot: DHCP, PXE, iPXE, TFTP, HTTP and DNS
 
-### 2.3 Queue-based scaling
+1. The server's firmware broadcasts a **DHCP** request. The DHCP server answers with an IP address plus the boot server (`next-server`) and boot file name.
+2. The firmware's **PXE** client downloads a small boot program over **TFTP**.
+3. That program is usually **iPXE**, which can fetch the rest over **HTTP**: a kernel and initramfs, and a per-machine script chosen by MAC address.
+4. The installer runs unattended using a seed file (Ubuntu **autoinstall** with **cloud-init**), or an image-based flow writes a prebuilt disk image directly, which is faster and more reproducible.
+5. **DNS** records (forward and reverse) are created for the host and its BMC so every component can find it by name.
 
-The basic rule sets replicas proportional to backlog:
+### 2.3 Source of truth: NetBox and DCIM
+
+**NetBox** combines **DCIM** (data-centre infrastructure management: sites, racks, devices, interfaces, cables) and **IPAM** (IP address management: prefixes, addresses, VLANs). It records the *intended* state of the infrastructure, and automation reconciles reality against it. Devices carry a status (planned, staged, active, failed, offline, decommissioning) that can drive workflows, and it exposes REST and GraphQL APIs and webhooks. A FOSDEM 2026 talk describes a zero-touch pipeline for an HPC site of about 100 racks, 150 switches and 300 nodes with NetBox as the source of truth ([slides](https://fosdem.org/2026/events/attachments/QTFECS-zero-touch-hpc-nodes/slides/266339/zero-touc_laolmdm.pdf)). **Drift detection** compares NetBox with what is actually observed and flags differences.
+
+### 2.4 The machine lifecycle
+
+A machine moves through a state machine: registered → inspected → available → provisioning → burn-in → ready → in service → draining → quarantined → repair → back to available, or decommissioned. Each transition has an owner, a timeout and a retry policy. Production tools implementing this include OpenStack Ironic and **Metal3** (Ironic for Kubernetes), **Tinkerbell** and Canonical **MAAS**.
+
+### 2.5 GPU health
+
+- **DCGM** (NVIDIA Data Center GPU Manager) provides passive health watches during jobs and active diagnostics at increasing levels of depth, covering PCIe, memory, thermal and NVLink faults ([DCGM docs](https://docs.nvidia.com/datacenter/dcgm/latest/learn/modules/health-monitoring.html)).
+- **XID errors** are numbered GPU driver error events. DCGM maps XID 94 to a contained memory error and XID 95 to an uncontained one; AWS's node-repair guide simulates XID 79 to test automatic repair ([AWS](https://docs.aws.amazon.com/eks/latest/userguide/ml-validate-gpu-node-repair.html)).
+- **Active checks** (DCGM diagnostics, GPU Burn stress tests, NCCL communication tests) run before handover or after a repair; **passive checks** watch telemetry continuously ([Together health checks](https://docs.together.ai/docs/health-checks)).
+- **Automated remediation**: NVIDIA's NVSentinel watches for errors and can quarantine, drain, label or reset GPUs ([NVSentinel](https://docs.nvidia.com/nvsentinel/getting-started/overview/)). Together AI's auto-repair applies one rule: no repair without a failed health check behind it ([Together](https://together.ai/blog/auto-repair-for-together-gpu-clusters)).
+
+### 2.6 Autoscaling the serving layer
+
+Pod autoscaling changes replicas: **KEDA** feeds Kubernetes' HPA from external metrics such as queue depth and adds **scale-to-zero**. Node autoscaling changes machines: Cluster Autoscaler and **Karpenter** add nodes for Pending pods and remove empty ones. The basic queue rule is:
 
 ```latex
 \text{desired replicas} = \left\lceil \frac{\text{queue depth}}{\text{target per replica}} \right\rceil
 ```
 
-The vLLM reference uses a target of 5 waiting requests, a 15 s polling interval and a 360 s cooldown before scaling down; scale-to-zero needs a second trigger on incoming request rate so a new request wakes the system. Variants weight the queue by expected tokens rather than requests, since one long request can cost as much as a hundred short ones.
+For **spot** capacity, the provider sends a notice about two minutes before reclaiming a machine. The correct response is to cordon the node, stop admitting work, finish or requeue in-flight requests through a `preStop` hook within `terminationGracePeriodSeconds`, and respect PodDisruptionBudgets ([Karpenter](https://karpenter.sh/v1.0/concepts/disruption/)).
 
-### 2.4 Spot interruption and graceful drain
-
-When a cloud reclaims a spot node, it sends a notice, typically two minutes ahead. A correct response: **cordon** the node so nothing new lands there; tell each worker to stop accepting requests; let in-flight requests finish or return them to the queue; then terminate. Kubernetes provides a **preStop hook** for the shutdown logic and `terminationGracePeriodSeconds` to bound it; a **PodDisruptionBudget** limits how many replicas may be down at once. Karpenter automates this sequence, launching a replacement first and then tainting, draining and terminating ([Karpenter](https://karpenter.sh/v1.0/concepts/disruption/)).
-
-### 2.5 Unit economics
-
-The figure that matters to a business is cost per unit of output:
+### 2.7 Unit economics
 
 ```latex
-\text{cost per 1M tokens} = \frac{\sum_{\text{nodes}} \text{GPU-hours} \times \text{hourly price}}{\text{tokens served}} \times 10^{6}
+\text{cost per 1M tokens} = \frac{\sum_{\text{machines}} \text{hours} \times \text{hourly price}}{\text{tokens served}} \times 10^{6}
 ```
 
-It must be read alongside a **service-level objective (SLO)**, for example p95 time-to-first-token under 2 s. **Goodput** counts only requests that met the SLO. A policy that is cheap but breaks the SLO is not a valid result.
+Cost is read alongside a **service-level objective (SLO)**, for example p95 time-to-first-token under 2 s; **goodput** counts only requests that met it.
 
 ## 3. System design
 
-Seven components run on one local Kubernetes cluster.
+The system has three layers: a virtual data centre, a fleet-lifecycle layer, and a serving layer. Each component is a separate service with its own tests.
 
-1. **Gateway and queue.** A small HTTP gateway accepts OpenAI-style requests and pushes them to a Redis queue with an estimated token count; it records arrival time for latency measurement.
-2. **Inference worker.** Pulls from the queue and serves requests. Version A is a faithful simulator: configurable model-load delay, prefill time proportional to prompt length, per-token decode time and a concurrency limit. Version B runs `llama-server` with a small quantised model. Both export Prometheus metrics named like vLLM's (`num_requests_waiting`, `num_requests_running`, time to first token).
-3. **Metrics.** A lightweight Prometheus scrapes workers and the queue; Grafana dashboards show queue depth, replicas, nodes and latency over time.
-4. **Pod autoscaler.** A KEDA `ScaledObject` on queue depth, with an activation trigger on request rate for scale-to-zero, and tuned polling, cooldown and stabilisation windows.
-5. **Node provisioner.** A small controller (Python with `kopf`, or Go) that watches Pending worker pods and adds simulated "GPU nodes" (k3d nodes labelled and tainted as GPU) after a configurable boot delay, removing nodes that stay empty beyond a timeout. Each node carries a capacity type, on-demand or spot, and an hourly price.
-6. **Spot interruption simulator.** A chaos controller that selects spot nodes at a configurable rate, posts a two-minute interruption notice, then deletes the node.
-7. **Drain logic and cost ledger.** Workers handle the notice through a preStop hook: stop pulling, finish requests that can complete in time, return the rest to the queue. A ledger records node-seconds by capacity type and tokens served, producing cost per million tokens.
+**Layer 1: Virtual data centre**
+
+1. **Servers.** Three or four KVM virtual machines (UEFI firmware via OVMF) on an isolated libvirt network with libvirt's own DHCP disabled. Each has a fixed MAC address and UUID and an empty disk, so it behaves like a newly racked server.
+2. **BMCs.** `sushy-tools` exposes each VM as a Redfish `ComputerSystem` backed by libvirt, supporting power control and boot-source override ([sushy-tools](https://docs.openstack.org/sushy-tools/latest/user/dynamic-emulator.html)); NVIDIA uses the same emulator to test hardware discovery without physical BMCs ([NVIDIA](https://docs.nvidia.com/infra-controller/documentation/reference/development/testing-with-the-sushy-emulator)). `VirtualBMC` adds an IPMI endpoint per VM, so both protocols are exercised.
+3. **Provisioning network services.** `dnsmasq` provides DHCP, TFTP and DNS on the provisioning network (alternatively Kea for DHCP and CoreDNS for DNS). `nginx` serves iPXE scripts, kernels, initramfs and disk images over HTTP.
+
+**Layer 2: Fleet lifecycle**
+
+4. **NetBox** (Docker Compose): site, rack, devices, interfaces with MAC addresses, BMC addresses, IP prefixes and reservations, device status, and custom fields for GPU model and count (simulated).
+5. **Provisioning controller** (Python with `pynetbox` and `sushy`, or Go). A reconciliation loop reads desired state from NetBox and drives reality toward it: writes DHCP reservations and DNS records from NetBox data, renders a per-MAC iPXE script and cloud-init seed, sets one-time PXE boot and powers on through Redfish, waits for a phone-home callback from the installed OS, and updates NetBox status. Every step is idempotent, with timeouts and bounded retries.
+6. **Cluster join and burn-in.** Installed machines run a k3s agent and join a k3s server, labelled and tainted as GPU nodes. A burn-in job (simulated GPU stress and an inter-node network test) must pass before the taint is removed and the node accepts work.
+7. **Health subsystem.** A node agent exports simulated GPU telemetry using DCGM-exporter metric names (temperature, ECC error counts, XID events, NVLink state). A fault injector produces realistic failures. A remediation controller maps each fault to an action from a policy table and records the evidence for every repair.
+
+**Layer 3: Serving and economics**
+
+8. **Gateway, queue and workers.** An OpenAI-style gateway pushes requests to a Redis queue; workers are a timing-faithful simulator or `llama-server` with a small quantised model, exporting vLLM-named metrics such as `num_requests_waiting`.
+9. **Autoscaling.** KEDA scales worker pods on queue depth, including to zero. A capacity autoscaler turns Pending pods into machine requests to the provisioning controller (power on and provision an available machine) and returns idle machines (drain, power off, mark available in NetBox). Cold start therefore includes real boot and provisioning time.
+10. **Spot simulator and cost ledger.** Machines are tagged on-demand or spot with an hourly price; a chaos controller issues two-minute interruption notices; the ledger records machine-hours by type and tokens served.
 
 ## 4. Implementation plan
 
-| # | Milestone | Deliverable | Done when |
-| --- | --- | --- | --- |
-| M1 | Cluster foundations | k3d cluster (1 server, 3 agents), kubectl and Helm workflow | A sample deployment scales manually and survives a node restart |
-| M2 | Worker and gateway | Simulated worker, Redis queue, gateway, Prometheus metrics | Requests flow end to end; metrics visible in Prometheus |
-| M3 | Queue-based pod scaling | KEDA ScaledObject on queue depth with scale-to-zero | Replicas follow a step load up and back to zero |
-| M4 | Node provisioning | Controller adding and removing simulated GPU nodes with boot delay | Pending pods trigger nodes; empty nodes are removed |
-| M5 | Spot interruption and drain | Chaos controller; preStop drain; requeue logic | Zero lost requests across 50 interruptions |
-| M6 | Cost ledger and dashboards | Per-node billing by capacity type; Grafana dashboards | Cost per 1M tokens computed for any run |
-| M7 | Policy comparison | Five policies on the same replayed trace | Section 5 results table and plots |
-| M8 | Realistic worker | Replace the simulator with `llama-server` on a small quantised model | Same experiments rerun; differences explained |
+Fourteen milestones in four phases. Each phase ends with something demonstrable on its own.
 
-Resource notes. A k3d cluster with KEDA, Redis, a slim Prometheus (not the full kube-prometheus stack) and several simulated workers is estimated to need 4–6 GB of RAM, which fits alongside development on a 16 GB machine. No public free tier offers GPUs inside Kubernetes, so GPU nodes are simulated; the control logic, timing and cost accounting are the subject of the project and behave identically. Use current published on-demand and spot GPU prices from one cloud provider in the cost model, and cite the date. Expected effort: three to four weeks part-time.
+**Phase A: Virtual data centre**
+
+| # | Milestone | Tasks | Done when |
+| --- | --- | --- | --- |
+| M1 | Virtual servers | Install libvirt and QEMU/KVM; create an isolated network without DHCP; create 3 UEFI VMs with fixed MACs and UUIDs and empty disks | VMs start and fall through to network boot with nothing answering |
+| M2 | Emulated BMCs | Run `sushy-emulator` against libvirt; add VirtualBMC per VM; write a small client for power, boot override and system inventory | `GET /redfish/v1/Systems` lists all VMs; Redfish and `ipmitool` both power a VM on and off and set one-time PXE boot |
+| M3 | Source of truth | Deploy NetBox; model site, rack, devices, interfaces, MACs, BMC IPs, prefixes, status and GPU custom fields with a `pynetbox` import script; write a drift checker comparing NetBox with libvirt and Redfish | All inventory comes from NetBox's API; an injected mismatch (wrong MAC) is reported |
+
+**Phase B: Zero-touch provisioning**
+
+| # | Milestone | Tasks | Done when |
+| --- | --- | --- | --- |
+| M4 | Network boot | Configure dnsmasq for DHCP, TFTP and DNS; chainload iPXE; serve kernel and initramfs over HTTP; generate reservations and DNS records from NetBox | A VM PXE-boots to the installer and resolves by hostname |
+| M5 | Unattended install | Ubuntu autoinstall with a per-MAC cloud-init seed (hostname, SSH key, k3s agent); then an image-based alternative that writes a prebuilt disk image | Hands-off install to a working host; install time recorded for both methods |
+| M6 | Provisioning controller | Reconciliation loop: NetBox status `planned` triggers provisioning; Redfish boot and power; phone-home endpoint; status moves to `staged`, then `active`; retries, timeouts and structured logs | Changing one field in NetBox brings a blank VM to a joined Kubernetes node with no manual step; time-to-ready measured |
+| M7 | Cluster join and burn-in | k3s server; join with labels and taints; burn-in job gating schedulability | A node becomes schedulable only after burn-in passes; a forced burn-in failure keeps it out |
+
+**Phase C: Health and repair**
+
+| # | Milestone | Tasks | Done when |
+| --- | --- | --- | --- |
+| M8 | Telemetry and fault injection | Node agent with DCGM-exporter-style metrics; injector for XID 79, 94 and 95, rising ECC counts, thermal throttling and NVLink-down; Prometheus alert rules | Each injected fault appears in Prometheus and fires its alert |
+| M9 | Automated remediation | Policy table mapping fault to action (GPU reset, reboot via Redfish, re-image, decommission); cordon and drain respecting PodDisruptionBudgets; NetBox status set to `failed`, then back to `active`; escalation ladder; evidence record per repair | An injected fault takes the node out of service, repairs it, re-runs burn-in and returns it, fully automatically, with an audit trail |
+
+**Phase D: Serving and economics**
+
+| # | Milestone | Tasks | Done when |
+| --- | --- | --- | --- |
+| M10 | Serving path | Gateway, Redis queue, worker simulator, Prometheus metrics, Grafana dashboards | Requests flow end to end; queue, latency and throughput visible |
+| M11 | Queue-based pod scaling | KEDA ScaledObject on queue depth; activation trigger for scale-to-zero; tuned polling and cooldown | Replicas follow a step load up and back to zero |
+| M12 | Machine-level scaling | Capacity autoscaler requests machines from the provisioning controller and returns idle ones; optional warm pool of pre-provisioned machines | Machine count follows load; cold start measured from power-on to first token |
+| M13 | Spot interruption and drain | Chaos controller; `preStop` drain; requeue; ledger by capacity type | Zero lost requests across 50 interruptions |
+| M14 | Evaluation and report | Replay the workload trace through all policies; write-up, diagrams, reproduction script | Section 5 results reproducible with one command |
+
+Resource budget (estimates): three VMs at 1.5–2 GB each, NetBox about 1.5 GB, k3s server about 1 GB, Prometheus, Redis and KEDA about 1 GB, roughly 10 GB in total. Reduce to two VMs if memory is tight, and run Phase D with the simulator workers rather than `llama-server`. Use current published GPU on-demand and spot prices from one provider in the cost model, with the date. Expected effort: six to eight weeks part-time.
 
 ## 5. Evaluation
 
-**Workload.** A 24-hour synthetic trace compressed to about one hour of wall-clock time, with a daily cycle, two sharp spikes and an idle period. Request lengths follow a long-tailed distribution.
-
-**Policies compared.**
-
-1. Static fleet sized for peak.
-2. CPU-based HPA (the Kubernetes default).
-3. Queue-depth KEDA scaling with a minimum of one replica.
-4. Queue-depth scaling with scale-to-zero.
-5. Queue-depth scaling on a spot/on-demand mix with graceful drain.
+**Fleet-lifecycle metrics**
 
 | Metric | Definition | Why it matters |
 | --- | --- | --- |
-| Cost per 1M tokens | Ledger cost ÷ tokens served × 10⁶ | The headline economic result |
-| Idle GPU-hours | Node-hours with no request in progress | Waste the policy failed to remove |
-| p95 / p99 TTFT | Time to first token at the tail | User-facing latency |
-| SLO attainment, goodput | % of requests within target; requests/s within target | Whether savings broke service |
-| Scale-up latency | Queue spike to first new token served | Cold-start cost |
-| Lost requests | Requests failed during interruptions | Correctness of drain |
-| Scaling oscillation | Replica changes per hour | Stability of the controller |
+| Time-to-ready | Power-on to schedulable node, p50 and max | Capacity delay on every scale-up |
+| Provisioning success rate | Successful runs ÷ attempts, with failure causes | Reliability of zero-touch flow |
+| Mean time to detect | Fault injection to node cordoned | How long bad hardware keeps receiving work |
+| Mean time to repair | Cordon to return-to-service | Capacity lost per fault |
+| False-positive repairs | Repairs without a confirmed fault | Wasted capacity and trust |
+| Drift incidents | NetBox-vs-reality mismatches found | Health of the source of truth |
 
-**Additional experiments.** Sensitivity to polling interval and cooldown; queue measured in requests vs estimated tokens; interruption rate from 0 to high on the spot-mix policy; cold-start delay sweep to find when scale-to-zero stops paying off.
+**Serving and cost metrics:** cost per 1M tokens, idle GPU-hours, p95 and p99 time-to-first-token, SLO attainment and goodput, requests lost to interruptions, and scaling oscillation.
+
+**Experiments.**
+
+1. Installer-based vs image-based provisioning: time-to-ready and failure rate.
+2. Parallel provisioning of one vs all machines at once: bottlenecks in DHCP, HTTP and the controller.
+3. Fault-injection campaign across all fault types: detection time, repair time and correct action chosen.
+4. Autoscaling policies (static, CPU-based HPA, queue-depth, scale-to-zero, spot mix) with real machine cold starts.
+5. Warm-pool size vs cost: how many pre-provisioned idle machines minimise cost while meeting the SLO.
 
 ## 6. What you will learn and what it demonstrates
 
 **What you will learn:**
 
-- **Kubernetes in depth.** Pods, deployments, services, scheduling, taints and tolerations, labels, Helm, and writing a custom controller.
-- **Autoscaling control.** Pod vs node autoscaling, metric selection, polling, cooldown and stabilisation, and why badly tuned controllers oscillate.
-- **Why LLM serving breaks standard assumptions.** GPU-bound work, preallocated memory, long cold starts and highly variable request costs.
-- **Reliability engineering.** Graceful shutdown, draining, requeueing, disruption budgets and chaos testing.
-- **Observability.** Prometheus metrics design, PromQL queries, Grafana dashboards and latency percentiles.
-- **FinOps.** Building a cost model, unit economics per million tokens, spot vs on-demand trade-offs, and reading cost together with SLOs.
+- **Server hardware management.** What a BMC is, how IPMI and Redfish control power, boot order, sensors and event logs, and how to automate them.
+- **The boot process end to end.** UEFI, DHCP options, PXE, TFTP, iPXE chainloading, kernel and initramfs, unattended installation and image-based provisioning.
+- **Network services.** DHCP reservations, forward and reverse DNS, and how provisioning breaks when either is wrong.
+- **Infrastructure as data.** Modelling a data centre in NetBox (DCIM and IPAM), driving automation from it, and detecting drift.
+- **Controllers and reconciliation.** Writing idempotent control loops with state machines, timeouts and retries, the pattern behind Kubernetes operators.
+- **GPU fleet health.** DCGM, XID errors, active vs passive checks, burn-in, and safe automated remediation.
+- **Kubernetes operations.** Cluster bootstrap with k3s, labels and taints, cordon and drain, PodDisruptionBudgets, KEDA and node autoscaling.
+- **FinOps.** Cost models, unit economics per million tokens, warm pools, and spot vs on-demand trade-offs read against an SLO.
 
 **What it demonstrates to a reviewer:**
 
-- You can run inference as a production service, not only as a model.
-- You make infrastructure decisions with a cost model and an SLO, the way platform teams are measured.
-- You can build and test failure handling deliberately, with a measurable result: zero lost requests under interruption.
+- You can take hardware from rack to service without manual steps, the core of fleet and compute roles at GPU clouds.
+- You treat health and repair as automated, evidence-based systems rather than manual operations.
+- You connect infrastructure decisions to cost and latency, the way platform teams are measured.
 
 ## 7. Extensions
 
-- **Prefix-aware routing.** Route each request to the worker most likely to hold its prompt prefix in cache (connects to Project 3), as llm-d and the Kubernetes Gateway API Inference Extension do. Compare hit rate and TTFT against round-robin.
-- **Disaggregated prefill and decode.** Separate worker pools for prompt processing and token generation, each scaled on its own signal.
-- **SLO-driven scaling.** Scale on predicted TTFT rather than raw queue length, in the spirit of Dynamo Planner's SLA mode.
-- **Predictive scaling.** Forecast load from the daily cycle and pre-warm nodes before spikes to hide cold starts.
-- **Real inference engine.** Swap the worker for vLLM on a single cloud GPU for one short validation run, confirming metric names and drain behaviour against the real engine.
+- **Slurm.** Run a small Slurm cluster on the same VMs with prolog and epilog scripts that run health checks before and after each job, as many HPC and training clusters do.
+- **Firmware lifecycle.** Model firmware versions in NetBox and orchestrate a rolling update through Redfish's `UpdateService`, one machine at a time, with health validation after each.
+- **Production tool comparison.** Re-implement Phase B with Metal3 or Tinkerbell and compare against your controller.
+- **Programmable data plane.** Write an eBPF/XDP load balancer in front of the workers. On the hardware side, DPUs such as NVIDIA BlueField run networking, storage and security services on the network card, programmed with the DOCA SDK; real DPU work needs the hardware, so the write-up should explain where a DPU would take over functions this project runs in software (overlay networking, storage access, isolation of tenant traffic).
+- **Prefix-aware routing and disaggregated serving.** Route requests to workers holding their prompt prefix in cache (Project 3), and split prefill and decode into separately scaled pools.
 
 ## 8. Glossary and references
 
 | Term | Meaning |
 | --- | --- |
-| Pod, deployment, node, service | Running container group; replica manager; machine; stable network endpoint |
-| Pending pod | A pod that cannot be placed for lack of resources |
-| Taint, toleration | Node marking that repels pods; pod permission to ignore it |
-| HPA | Kubernetes' Horizontal Pod Autoscaler |
-| KEDA, ScaledObject, scaler | Event-driven autoscaler; its configuration; its metric source |
-| Scale-to-zero, activation | Removing all replicas when idle; the trigger that wakes them |
-| Cluster Autoscaler, Karpenter | Node-level autoscalers |
-| Cold start | Delay from scale-up decision to serving capacity |
-| Queue depth, backlog | Requests or tokens waiting |
-| Polling interval, cooldown, stabilisation window | How often to check; how long to wait before scaling down; smoothing |
-| Spot / preemptible instance | Discounted capacity the provider can reclaim |
-| Interruption notice | Advance warning before reclaim |
-| Cordon, drain | Block new pods on a node; move existing work off it |
-| preStop hook, termination grace period | Shutdown handler; its time limit |
-| PodDisruptionBudget | Minimum available replicas during disruption |
-| SLO, SLA | Internal latency target; contractual commitment |
-| p95, p99 | Latency below which 95% or 99% of requests fall |
-| Goodput | Throughput counting only SLO-compliant requests |
-| FinOps, unit economics | Cloud cost management; cost per unit of output |
-| Prometheus, PromQL, Grafana | Metrics store; its query language; dashboards |
-| Prefix-aware routing | Sending requests to workers with matching cached prefixes |
-| Disaggregated serving | Prefill and decode on separate worker pools |
+| BMC | Independent management controller on a server's motherboard |
+| IPMI | Older binary protocol for BMC control |
+| Redfish | DMTF REST/JSON standard for server management |
+| Out-of-band management | Controlling hardware independently of its operating system |
+| DHCP, DHCP reservation | Automatic IP assignment; a fixed address for a known MAC |
+| PXE, iPXE | Firmware network boot; an extensible boot loader fetching over HTTP |
+| TFTP | Minimal file transfer protocol used in PXE |
+| Kernel, initramfs | Linux kernel and the small in-memory filesystem used at boot |
+| Autoinstall, cloud-init | Ubuntu unattended install; first-boot configuration |
+| Image-based provisioning | Writing a prebuilt disk image instead of installing |
+| Forward and reverse DNS | Name to IP; IP to name |
+| NetBox, DCIM, IPAM | Source-of-truth tool; data-centre and IP inventory |
+| Source of truth, drift | Authoritative intended state; divergence from it |
+| Reconciliation loop | Repeatedly moving actual state toward desired state |
+| Zero-touch provisioning | Rack to service with no manual steps |
+| Burn-in | Stress testing a node before it receives work |
+| DCGM, DCGM exporter | NVIDIA GPU management and diagnostics; its Prometheus exporter |
+| XID error | Numbered GPU driver fault event |
+| Cordon, drain, quarantine | Block new work; move work off; hold for repair |
+| RMA | Returning faulty hardware to the vendor |
+| k3s | Lightweight Kubernetes distribution |
+| KEDA, Karpenter | Event-driven pod autoscaler; node provisioner |
+| Spot instance, interruption notice | Reclaimable discounted capacity; warning before reclaim |
+| Warm pool | Pre-provisioned idle machines to hide cold starts |
+| SLO, goodput | Latency target; throughput within it |
+| DPU, DOCA | Programmable network processor (e.g. BlueField); its SDK |
+| Metal3, Tinkerbell, MAAS, Ironic | Production bare-metal provisioning systems |
 
 **References**
 
-1. vLLM Production Stack, *Autoscaling with KEDA*. [docs.vllm.ai](https://docs.vllm.ai/projects/production-stack/en/latest/use_cases/autoscaling-keda.html)
-2. KEDA graduation announcement, CNCF, Aug 2023. [cncf.io](https://www.cncf.io/announcements/2023/08/22/cloud-native-computing-foundation-announces-graduation-of-kubernetes-autoscaler-keda/)
-3. Karpenter, *Disruption*. [karpenter.sh](https://karpenter.sh/v1.0/concepts/disruption/)
-4. NVIDIA Dynamo, *Planner*. [docs.nvidia.com](https://docs.nvidia.com/dynamo/latest/components/planner)
-5. KServe, *LLMInferenceService autoscaling* (llm-d Workload Variant Autoscaler). [kserve.github.io](https://kserve.github.io/website/docs/next/model-serving/generative-inference/llmisvc/autoscaling/llmisvc-autoscaling)
-6. AIBrix release. [vllm.ai](https://vllm.ai/blog/aibrix-release)
-7. *Why vLLM autoscaling on Kubernetes breaks*. [dev.to](https://dev.to/soniarotglam/why-vllm-autoscaling-on-kubernetes-breaks-and-what-to-use-instead-1231)
+1. sushy-tools, *Virtual Redfish BMC*. [docs.openstack.org](https://docs.openstack.org/sushy-tools/latest/user/dynamic-emulator.html)
+2. NVIDIA, *Testing hardware discovery with the Sushy BMC emulator*. [docs.nvidia.com](https://docs.nvidia.com/infra-controller/documentation/reference/development/testing-with-the-sushy-emulator)
+3. FOSDEM 2026, *Zero-touch HPC nodes* (NetBox as source of truth). [slides](https://fosdem.org/2026/events/attachments/QTFECS-zero-touch-hpc-nodes/slides/266339/zero-touc_laolmdm.pdf)
+4. NVIDIA DCGM, *Health monitoring*. [docs.nvidia.com](https://docs.nvidia.com/datacenter/dcgm/latest/learn/modules/health-monitoring.html)
+5. NVIDIA NVSentinel. [docs.nvidia.com](https://docs.nvidia.com/nvsentinel/getting-started/overview/)
+6. AWS, *Validate EKS node repair with XID injection*. [docs.aws.amazon.com](https://docs.aws.amazon.com/eks/latest/userguide/ml-validate-gpu-node-repair.html)
+7. Together AI, *Health checks* and *Auto repair*. [docs](https://docs.together.ai/docs/health-checks), [blog](https://together.ai/blog/auto-repair-for-together-gpu-clusters)
+8. vLLM Production Stack, *Autoscaling with KEDA*. [docs.vllm.ai](https://docs.vllm.ai/projects/production-stack/en/latest/use_cases/autoscaling-keda.html)
+9. Karpenter, *Disruption*. [karpenter.sh](https://karpenter.sh/v1.0/concepts/disruption/)
+10. NVIDIA Dynamo, *Planner*. [docs.nvidia.com](https://docs.nvidia.com/dynamo/latest/components/planner)
+11. Job postings cited in Section 1: Lambda, Together AI, Anthropic, OpenAI (links inline).
